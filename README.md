@@ -113,6 +113,14 @@ stories in `sync_story_retry` in the state file. They are resubmitted, 500
 per tick, as soon as a story write goes through again. `backfill` does not
 do this; check its tasks yourself after a large run.
 
+For a longer embedder outage, set `PAUSE_STORY_WRITES=true`. Each failing
+story batch spends minutes retrying the provider, and the task queue is
+global, so comments wait behind it. While the switch is on, sync and backfill
+write only comments and park every story they fetch in `sync_story_retry`, and
+`enrich` idles, because its writes need embedding too. Remove the switch and
+restart: the first story write that succeeds starts the replay, and each
+parked story is fetched again from HN at that point.
+
 | Env var | Default | Purpose |
 |---|---|---|
 | `MEILI_URL` | `http://localhost:7700` | Meilisearch endpoint |
@@ -120,6 +128,7 @@ do this; check its tasks yourself after a large run.
 | `INDEXER_CONCURRENCY` | `128` | Parallel HN API requests |
 | `INDEXER_BATCH_SIZE` | `2000` | Ids per chunk / docs per payload |
 | `INDEXER_STATE_FILE` | `indexer-state.json` | Resume checkpoint |
+| `PAUSE_STORY_WRITES` | `false` | Hold story writes during an embedder outage (see above) |
 | `BACKFILL_RECENT` | — | Limit `run` backfill depth (unset = full corpus) |
 | `SYNC_INTERVAL` | `30` | Live-sync poll seconds |
 | `ENRICH_ON_SYNC` | — | Enrich continuously inside `run` (compose sets `true`) |

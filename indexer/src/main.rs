@@ -54,6 +54,14 @@ struct Cli {
     )]
     batch_size: usize,
 
+    /// Hold every story write: sync and backfill keep indexing comments and
+    /// park the stories they fetch in the retry set, and enrich idles. Use it
+    /// while the `hn-stories` embedder's provider is down, so its failing
+    /// batches stop stalling the task queue. Turn it off and sync replays
+    /// the parked stories.
+    #[arg(long, env = "PAUSE_STORY_WRITES", global = true)]
+    pause_story_writes: bool,
+
     /// Path of the checkpoint file used to resume work
     #[arg(
         long,
@@ -252,6 +260,8 @@ struct Ctx {
     meili: Meili,
     concurrency: usize,
     batch_size: usize,
+    /// See `Cli::pause_story_writes`.
+    pause_story_writes: bool,
     state_file: PathBuf,
     state: Mutex<State>,
 }
@@ -291,14 +301,23 @@ impl Ctx {
         let (comments, stories): (Vec<_>, Vec<_>) = docs
             .into_iter()
             .partition(|doc| meili::index_for(&doc.kind) == meili::COMMENTS_INDEX);
-        let story_task = self
-            .meili
-            .add_documents(meili::STORIES_INDEX, &stories)
-            .await?
-            .map(|task| StoryTask {
-                task,
-                ids: stories.iter().map(|doc| doc.id).collect(),
-            });
+        let story_task = if self.pause_story_writes {
+            // Parked, not dropped: sync replays the retry set once writes
+            // are back on, refetching each story from HN at that point.
+            let mut state = self.state.lock().await;
+            state
+                .sync_story_retry
+                .extend(stories.iter().map(|doc| doc.id));
+            None
+        } else {
+            self.meili
+                .add_documents(meili::STORIES_INDEX, &stories)
+                .await?
+                .map(|task| StoryTask {
+                    task,
+                    ids: stories.iter().map(|doc| doc.id).collect(),
+                })
+        };
         self.meili
             .add_documents(meili::COMMENTS_INDEX, &comments)
             .await?;
@@ -382,10 +401,12 @@ async fn sync(ctx: &Ctx, interval: u64) -> Result<()> {
                 outcomes.push((uid, ctx.meili.task_outcome(uid).await?));
             }
             // Replay failed stories only when a write just went through:
-            // during an outage that would resubmit them every tick.
+            // during an outage that would resubmit them every tick. Never
+            // while paused: index_ids would park them again, and the removal
+            // below would then drop them.
             let retry: Vec<u64> = {
                 let mut state = ctx.state.lock().await;
-                if settle_story_tasks(&mut state, &outcomes) {
+                if settle_story_tasks(&mut state, &outcomes) && !ctx.pause_story_writes {
                     state
                         .sync_story_retry
                         .iter()
@@ -413,6 +434,9 @@ async fn sync(ctx: &Ctx, interval: u64) -> Result<()> {
                 state.sync_story_retry.len()
             };
             ctx.save_state().await?;
+            if ctx.pause_story_writes {
+                warn!("sync: story writes paused (PAUSE_STORY_WRITES), {waiting} stories parked");
+            }
             if !retry.is_empty() {
                 info!(
                     "sync: resubmitted {} stories whose write had failed, {waiting} still waiting",
@@ -601,6 +625,16 @@ async fn enrich_loop(
     let mut described: u64 = 0;
 
     loop {
+        // Every enrich write changes what gets embedded, so it would fail
+        // like a sync write while the embedder is down.
+        if ctx.pause_story_writes {
+            let Some(interval) = watch else {
+                anyhow::bail!("story writes are paused (PAUSE_STORY_WRITES); not enriching");
+            };
+            warn!("enrich: story writes paused (PAUSE_STORY_WRITES), idling");
+            tokio::time::sleep(interval).await;
+            continue;
+        }
         let batch_size = match limit {
             Some(cap) => (cap - attempted).min(max_batch) as usize,
             None => max_batch as usize,
@@ -852,6 +886,7 @@ async fn main() -> Result<()> {
         meili: Meili::new(cli.meili_url.clone(), cli.meili_key.clone()),
         concurrency: cli.concurrency,
         batch_size: cli.batch_size,
+        pause_story_writes: cli.pause_story_writes,
         state_file: cli.state_file.clone(),
         state: Mutex::new(state),
     });
